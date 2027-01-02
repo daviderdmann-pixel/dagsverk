@@ -1,5 +1,5 @@
 // Wird beim Bauen durch tools/build.js ersetzt (Version + Inhalts-Hash), damit installierte Apps jede neue Fassung erkennen.
-const CACHE = 'dagsverk-1.4.0-7027751a';
+const CACHE = 'dagsverk-1.4.1-292345b4';
 // Bilder der Postkarten (seit 24.114.0): eigener Speicher, der bei neuen Fassungen bleibt; einmal geladen, offline da
 const PICS = 'dagsverk-bilder';
 // Aufnahmen der Lesetexte (seit 26.12.50): füllt die App selbst (part_ton.js), hier nur vor dem Aufräumen geschützt

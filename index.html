@@ -8504,7 +8504,7 @@ function trapMeta(lang, id){
 }
 
 // Versionsnummer, setzt tools/build.js aus package.json ein
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 /* ---------- Speicher ---------- */
 const KEY = 'dagsverk-v1';
 const freshDB = () => ({ v:3, settings:{ size:'normal', lang:'nb', refill:true }, used:{}, tatFetch:{}, st:{}, own:{ nb:[] }, tat:{ nb:[] }, log:{}, done:{}, gen:{}, run:null, stairBase:{ nb:1 } });
@@ -17175,7 +17175,7 @@ function viewHome(){
   // Kopf in einer Zeile (seit 24.171.0): Gruß in der Zielsprache, rechts Sprache und Einstellungen. Das Datum stand bis 24.170
   // darunter (in der Zielsprache), die Woche daneben; die Woche steht jetzt auf der Karte, das Datum nicht mehr auf „Heute“.
   const hello = `<header class="hello">${greetHtml(lang)}${toolsHtml()}</header>`;
-  return `${hello}${noticeHtml() || storeHint() || backupHint()}${intro}${monthRecap()}<section class="today hero"${skyHeroStyle(lang)}>${skyDecoHtml()}${card}</section>${doneToday ? '' : `<div class="rows kahome">${kastenRowHtml()}</div>`}${more}${weakHtml(lang)}${findHtml(lang)}`;
+  return `${hello}${noticeHtml() || syncHint() || storeHint() || backupHint()}${intro}${monthRecap()}<section class="today hero"${skyHeroStyle(lang)}>${skyDecoHtml()}${card}</section>${doneToday ? '' : `<div class="rows kahome">${kastenRowHtml()}</div>`}${more}${weakHtml(lang)}${findHtml(lang)}`;
 }
 // Was heute in dieser Sprache passiert ist: Zeit, Neues, Wiederholungen, alles Üben des Tages zusammen
 // Schwerpunkt der Woche nach dem Tagwerk (seit 24.163.0; vorher stand er nur vor dem Tagwerk): Aufgaben seit Montag, gezählt wie in
@@ -19777,7 +19777,7 @@ document.addEventListener('keydown', e => { if (e.key !== 'Enter' || e.isComposi
    eigenes Konto und hat damit ihren eigenen Lernstand. Zusammengeführt wird dreiseitig: der letzte gemeinsame Stand (Basis), dieses
    Gerät, das andere. So zählt an zwei Geräten Geübtes zusammen, und nichts geht verloren. */
 const SY_KEY = 'dagsverk-abgleich', SY_BASE = 'dagsverk-abgleich-basis', SY_FILE = 'dagsverk-lernstand.json', SY_API = 'https://api.github.com';
-const SY = { on:false, busy:false, err:'', last:'', timer:0 };
+const SY = { on:false, busy:false, want:false, err:'', last:'', timer:0 };
 const syConf = () => { try { return JSON.parse(localStorage.getItem(SY_KEY) || 'null'); } catch (e) { return null; } };
 const syWrite = o => { try { if (o) localStorage.setItem(SY_KEY, JSON.stringify(o)); else { localStorage.removeItem(SY_KEY); localStorage.removeItem(SY_BASE); } return true; } catch (e) { return false; } };
 // Nur auf diesem Gerät: laufende Runde, Entwürfe, Tageswahl. st und Karten werden einzeln nach dem letzten Üben verglichen
@@ -19795,9 +19795,9 @@ function syMerge(b, l, r, first, add){
   if (l === undefined) return b === undefined || !syEq(b, r) || first ? r : undefined;
   if (r === undefined) return b === undefined || !syEq(b, l) || first ? l : undefined;
   if (typeof l === 'number' && typeof r === 'number') return first || !add ? (l === r || b === r ? l : b === l ? r : Math.max(l, r)) : r + l - (typeof b === 'number' ? b : 0);
-  if (syEq(l, r) && !add) return l;
   if (syObj(l) && syObj(r)) { const o = {}; new Set([...Object.keys(r), ...Object.keys(l)]).forEach(k => { const v = syMerge(syObj(b) ? b[k] : undefined, l[k], r[k], first, k === 'mc' || k === 'ac' ? false : add || SY_ADD.has(k)); if (v !== undefined) o[k] = v; }); return o; }
-  if (syEq(l, r)) return l;
+  // Gleich heißt nicht fertig: Haben beide Geräte gleich viel geübt, müssen die Zähler darin trotzdem addiert werden (oben und bei Reihen)
+  if (syEq(l, r) && !(add && Array.isArray(l))) return l;
   if (b !== undefined && syEq(b, l)) return r;
   if (b !== undefined && syEq(b, r)) return l;
   if (Array.isArray(l) && Array.isArray(r)) {
@@ -19834,14 +19834,29 @@ async function syRead(token, id){
   const text = f.truncated ? await (await fetch(f.raw_url, { cache:'no-store' })).text() : f.content;
   return parseBackup(text);
 }
-const syIdle = () => !['run', 'kastenrun', 'write', 'shadow', 'text', 'own', 'samtale', 'lstrun', 'lsterg', 'lstthema'].includes(S.view) && !S.pop;
+// Eine beendete Kartenrunde steht noch auf „kastenrun“, stört aber niemanden mehr
+const syIdle = () => (!['run', 'kastenrun', 'write', 'shadow', 'text', 'own', 'samtale', 'lstrun', 'lsterg', 'lstthema'].includes(S.view) || (S.view === 'kastenrun' && !!S.ka && !!S.ka.end)) && !S.pop;
 async function syncNow(manual){
   const C = syConf(); if (!C || SY.busy) return false;
-  if (!manual && (navigator.onLine === false || !syIdle())) return false;
-  SY.busy = true; SY.err = ''; if (S.view === 'settings') render();
-  try {
+  // Mitten in einer Übung nicht stören, aber vormerken: syncWake holt es beim nächsten Ansichtswechsel nach
+  if (!manual && !syIdle()) { SY.want = true; return false; }
+  if (!manual && navigator.onLine === false) return false;
+  SY.want = false; SY.busy = true; SY.err = ''; if (S.view === 'settings') render();
+  try { return await syRound(C, manual); }
+  catch (e) {
+    let s = /** @type {any} */ (e).status;
+    // Der gemerkte Gist ist weg (gelöscht): einmal neu suchen oder anlegen. Ohne Basis, sonst sähe der fehlende Stand wie Gelöschtes aus
+    if (s === 404 && C.id) { C.id = null; C.base = false; try { return await syRound(C, manual); } catch (e2) { s = /** @type {any} */ (e2).status; } }
+    SY.err = syText(s); C.bad = s === 401 || s === 403 || s === 404 ? s : 0; if (!C.since) C.since = Date.now();
+    if (syConf()) syWrite(C); return false;
+  }
+  finally { SY.busy = false; if (['home', 'settings', 'progress', 'extra', 'kasten', 'lernstand'].includes(S.view)) render(); }
+}
+async function syRound(C, manual){
     if (!C.id) C.id = await syFind(C.token);
     const remote = C.id ? await syRead(C.token, C.id) : null;
+    // Hat inzwischen eine Übung begonnen? Dann später, sonst risse das Einspielen sie ab
+    if (!manual && !syIdle()) { SY.want = true; return false; }
     let base = null; try { base = C.base ? JSON.parse(localStorage.getItem(SY_BASE) || 'null') : null; } catch (e) {}
     if (remote) {
       const m = syncMerge(base, DB, remote), changed = !syEq(syPlain(m), syPlain(DB));
@@ -19850,29 +19865,38 @@ async function syncNow(manual){
     const files = { [SY_FILE]:{ content:JSON.stringify(syPlain(DB)) } };
     if (C.id) { if (!remote || !syEq(syPlain(DB), syPlain(remote))) await syCall(C.token, `/gists/${C.id}`, { method:'PATCH', body:JSON.stringify({ files }) }); }
     else C.id = (await syCall(C.token, '/gists', { method:'POST', body:JSON.stringify({ description:'Dagsverk: Lernstand', public:false, files }) })).id;
-    C.last = Date.now(); C.base = true;
+    C.last = Date.now(); C.base = true; C.bad = 0; C.since = 0;
     try { localStorage.setItem(SY_BASE, JSON.stringify(syBaseOf(DB))); } catch (e) { C.base = false; }
-    syWrite(C); return true;
-  } catch (e) { SY.err = syText(/** @type {any} */ (e).status); return false; }
-  finally { SY.busy = false; if (['home', 'settings', 'progress', 'extra', 'kasten', 'lernstand'].includes(S.view)) render(); }
+    if (syConf()) syWrite(C); return true;
+}
+const syncWake = () => { if (SY.want && syIdle()) { SY.want = false; syncSoon(); } };
+// Startseite: abgelehnter Schlüssel sofort, andere Fehler erst nach drei Tagen ohne einen gelungenen Abgleich
+function syncHint(){
+  const C = syConf(); if (!C || !(C.bad || (C.since && Date.now() - C.since > 3 * 864e5))) return '';
+  return `<div class="notice warn"><span>${C.bad ? 'Der Abgleich ruht: GitHub nimmt den Schlüssel nicht mehr an.' : 'Der Abgleich klappt seit einigen Tagen nicht.'} Dein Lernstand ist auf diesem Gerät sicher.</span><button type="button" class="link" data-a="toSettings">Ansehen</button></div>`;
 }
 function syncSoon(ms = 1500){ if (!syConf()) return; clearTimeout(SY.timer); SY.timer = setTimeout(() => syncNow(false), ms); }
 function syncRowsHtml(){
-  const C = syConf();
+  const C = syConf(), link = '<a href="https://github.com/settings/tokens/new?scopes=gist&description=Dagsverk" target="_blank" rel="noopener">GitHub</a>';
   if (!C) return `<p class="setl-n mt0">Mit einem kostenlosen GitHub-Konto bleibt dein Lernstand auf allen Geräten gleich. Jede Person nimmt ihr eigenes Konto.</p>
   <section class="form"><label>Zugangsschlüssel<input type="password" id="sytok" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ghp_…"></label></section>
   ${SY.err ? `<p class="setl-n sybad">${esc(SY.err)}</p>` : ''}
   <button type="button" class="ghost kaplus" data-a="syon">Abgleich einschalten</button>
-  <p class="setl-n">Den Schlüssel legst du bei <a href="https://github.com/settings/tokens/new?scopes=gist&description=Dagsverk" target="_blank" rel="noopener">GitHub</a> an: nur das Häkchen „gist“, dann „Generate token“. Derselbe Schlüssel gilt für alle deine Geräte. Er bleibt auf dem Gerät. Der Lernstand liegt in einem geheimen Gist: Er ist nicht auffindbar, aber wer seine Adresse kennt, könnte ihn lesen.</p>`;
+  <p class="setl-n">Den Schlüssel legst du bei ${link} an: nur das Häkchen „gist“, dann „Generate token“. Derselbe Schlüssel gilt für alle deine Geräte. Er bleibt auf dem Gerät. Der Lernstand liegt in einem geheimen Gist: Er ist nicht auffindbar, aber wer seine Adresse kennt, könnte ihn lesen.</p>`;
   const ago = C.last ? Math.round((Date.now() - C.last) / 60000) : -1;
   return `<div class="rows"><button type="button" class="row" data-a="synow"${SY.busy ? ' disabled' : ''}><span class="txt"><span class="rt">${SY.busy ? 'Gleicht ab …' : 'Jetzt abgleichen'}</span><span class="rd">${SY.err ? esc(SY.err) : ago < 0 ? 'Noch nicht abgeglichen' : ago < 1 ? 'Gerade abgeglichen' : ago < 60 ? `Zuletzt vor ${plural(ago, 'Minute', 'Minuten')}` : `Zuletzt am ${fmtDM(ymd(new Date(C.last)))}`}</span></span></button>
   <button type="button" class="row" data-a="syoff"><span class="txt"><span class="rt">Abgleich ausschalten</span><span class="rd">Der Lernstand bleibt hier und bei GitHub, der Schlüssel wird gelöscht</span></span></button></div>
+  ${C.bad ? `<p class="setl-n">Leg bei ${link} im selben Konto einen neuen Schlüssel an (nur das Häkchen „gist“) und füg ihn hier ein. Es geht nichts verloren.</p>
+  <section class="form"><label>Neuer Zugangsschlüssel<input type="password" id="sytok" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="ghp_…"></label></section>
+  <button type="button" class="ghost kaplus" data-a="syon">Schlüssel erneuern</button>` : ''}
   <p class="setl-n">Beim Öffnen der App und nach jeder Runde gleicht Dagsverk von selbst ab.</p>`;
 }
 const SY_ACTIONS = {
   async 'syon'(){
     const el = $('#sytok'), token = el ? el.value.trim() : ''; if (!token) { if (el) el.focus(); return; }
-    syWrite({ token }); if (await syncNow(true)) note('Abgleich eingeschaltet.', 'ok'); else syWrite(null);
+    // Erneuern behält Gist und Basis: Beides Geübte zählt weiter zusammen. Klappt es nicht, bleibt der alte Eintrag
+    const old = syConf(); syWrite(Object.assign({}, old, { token }));
+    if (await syncNow(true)) note(old ? 'Schlüssel erneuert.' : 'Abgleich eingeschaltet.', 'ok'); else syWrite(old);
     render();
   },
   'synow'(){ syncNow(true); }, 'syoff'(){ syWrite(null); SY.err = ''; note('Abgleich ausgeschaltet.', 'ok'); render(); }
@@ -19932,7 +19956,7 @@ function flyFrom(from, sel){
   if (Math.abs(dx) + Math.abs(dy) < 2) return;
   el.animate([{ transform:`translate(${dx}px, ${dy}px)` }, { transform:'none' }], { duration:MOTION.base, easing:MOTION.ease });
 }
-function goView(v){ S.view = v; render(); window.scrollTo(0, 0); }
+function goView(v){ S.view = v; render(); window.scrollTo(0, 0); syncWake(); }
 // Sonderzeichen nehmen dem Feld den Fokus nicht. Seit 26.12.16 auch der Abspieler (Hördiktat, Zahlen) nicht, solange man schreibt:
 // Wer mitten im Satz noch einmal hören will, behält die Tastatur; vorher ging sie bei jedem Abspielen zu
 document.addEventListener('pointerdown', e => {
